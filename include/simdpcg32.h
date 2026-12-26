@@ -60,18 +60,7 @@ static inline void avx2_pcg32_initialize(avx2_pcg32_random_t *rng,
 // credit Wenzel Jakob
 // https://github.com/wjakob/pcg32/blob/master/pcg32_8.h
 static inline __m256i avx2_pcg32_random_r(avx2_pcg32_random_t *rng) {
-  const __m256i mask_l = _mm256_set1_epi64x(UINT64_C(0x00000000ffffffff));
-  const __m256i shift0 = _mm256_set_epi32(7, 7, 7, 7, 6, 4, 2, 0);
-  const __m256i shift1 = _mm256_set_epi32(6, 4, 2, 0, 7, 7, 7, 7);
-  const __m256i const32 = _mm256_set1_epi32(32);
-
   __m256i s0 = rng->state[0], s1 = rng->state[1];
-
-  /* Extract low and high words for partial products below */
-  __m256i s0_l = _mm256_and_si256(s0, mask_l);
-  __m256i s0_h = _mm256_srli_epi64(s0, 32);
-  __m256i s1_l = _mm256_and_si256(s1, mask_l);
-  __m256i s1_h = _mm256_srli_epi64(s1, 32);
 
   /* Improve high bits using xorshift step */
   __m256i s0s = _mm256_srli_epi64(s0, 18);
@@ -83,50 +72,62 @@ static inline __m256i avx2_pcg32_random_r(avx2_pcg32_random_t *rng) {
   __m256i s0xs = _mm256_srli_epi64(s0x, 27);
   __m256i s1xs = _mm256_srli_epi64(s1x, 27);
 
-  __m256i xors0 = _mm256_and_si256(mask_l, s0xs);
-  __m256i xors1 = _mm256_and_si256(mask_l, s1xs);
-
   /* Use high bits to choose a bit-level rotation */
   __m256i rot0 = _mm256_srli_epi64(s0, 59);
   __m256i rot1 = _mm256_srli_epi64(s1, 59);
 
-  /* 64 bit multiplication using 32 bit partial products :( */
+  /* Advance 64-bit LCG state */
+#if defined(__AVX512DQ__) && defined(__AVX512VL__)
+  __m256i mult = _mm256_blend_epi32(
+      rng->pcg32_mult_l, _mm256_slli_epi64(rng->pcg32_mult_h, 32), 0xAA);
+  __m256i s0n = _mm256_mullo_epi64(s0, mult);
+  __m256i s1n = _mm256_mullo_epi64(s1, mult);
+#else
+  /* 64-bit multiplication using 32-bit partial products; _mm256_mul_epu32
+   * ignores the upper 32 bits of each 64-bit lane so no low-word mask is needed. */
+  __m256i s0_h = _mm256_srli_epi64(s0, 32);
+  __m256i s1_h = _mm256_srli_epi64(s1, 32);
+
   __m256i m0_hl = _mm256_mul_epu32(s0_h, rng->pcg32_mult_l);
   __m256i m1_hl = _mm256_mul_epu32(s1_h, rng->pcg32_mult_l);
-  __m256i m0_lh = _mm256_mul_epu32(s0_l, rng->pcg32_mult_h);
-  __m256i m1_lh = _mm256_mul_epu32(s1_l, rng->pcg32_mult_h);
+  __m256i m0_lh = _mm256_mul_epu32(s0, rng->pcg32_mult_h);
+  __m256i m1_lh = _mm256_mul_epu32(s1, rng->pcg32_mult_h);
+  __m256i m0_ll = _mm256_mul_epu32(s0, rng->pcg32_mult_l);
+  __m256i m1_ll = _mm256_mul_epu32(s1, rng->pcg32_mult_l);
 
-  /* Assemble lower 32 bits, will be merged into one 256 bit vector below */
-  xors0 = _mm256_permutevar8x32_epi32(xors0, shift0);
-  rot0 = _mm256_permutevar8x32_epi32(rot0, shift0);
-  xors1 = _mm256_permutevar8x32_epi32(xors1, shift1);
-  rot1 = _mm256_permutevar8x32_epi32(rot1, shift1);
-
-  /* Continue with partial products */
-  __m256i m0_ll = _mm256_mul_epu32(s0_l, rng->pcg32_mult_l);
-  __m256i m1_ll = _mm256_mul_epu32(s1_l, rng->pcg32_mult_l);
-
-  __m256i m0h = _mm256_add_epi64(m0_hl, m0_lh);
-  __m256i m1h = _mm256_add_epi64(m1_hl, m1_lh);
-
-  __m256i m0hs = _mm256_slli_epi64(m0h, 32);
-  __m256i m1hs = _mm256_slli_epi64(m1h, 32);
+  __m256i m0hs = _mm256_slli_epi64(_mm256_add_epi64(m0_hl, m0_lh), 32);
+  __m256i m1hs = _mm256_slli_epi64(_mm256_add_epi64(m1_hl, m1_lh), 32);
 
   __m256i s0n = _mm256_add_epi64(m0hs, m0_ll);
   __m256i s1n = _mm256_add_epi64(m1hs, m1_ll);
-
-  __m256i xors = _mm256_or_si256(xors0, xors1);
-  __m256i rot = _mm256_or_si256(rot0, rot1);
+#endif
 
   rng->state[0] = _mm256_add_epi64(s0n, rng->inc[0]);
   rng->state[1] = _mm256_add_epi64(s1n, rng->inc[1]);
 
-  /* Finally, rotate and return the result */
-  __m256i result =
-      _mm256_or_si256(_mm256_srlv_epi32(xors, rot),
-                      _mm256_sllv_epi32(xors, _mm256_sub_epi32(const32, rot)));
+#if defined(__AVX512VL__)
+  /* Rotate even 32-bit lanes first, then pack the 8 results in one shuffle+permute. */
+  __m256i r0 = _mm256_rorv_epi32(s0xs, rot0);
+  __m256i r1 = _mm256_rorv_epi32(s1xs, rot1);
+  __m256i packed = _mm256_castps_si256(
+      _mm256_shuffle_ps(_mm256_castsi256_ps(r0), _mm256_castsi256_ps(r1), 0x88));
+  return _mm256_permute4x64_epi64(packed, 0xD8);
+#else
+  /* Pack even 32-bit lanes of s0xs/s1xs and rot0/rot1 without cross-lane vpermd. */
+  __m256i xors = _mm256_permute4x64_epi64(
+      _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(s0xs),
+                                            _mm256_castsi256_ps(s1xs), 0x88)),
+      0xD8);
+  __m256i rot = _mm256_permute4x64_epi64(
+      _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(rot0),
+                                            _mm256_castsi256_ps(rot1), 0x88)),
+      0xD8);
+  const __m256i const32 = _mm256_set1_epi32(32);
 
-  return result;
+  /* Finally, rotate and return the result */
+  return _mm256_or_si256(_mm256_srlv_epi32(xors, rot),
+                         _mm256_sllv_epi32(xors, _mm256_sub_epi32(const32, rot)));
+#endif
 }
 
 typedef struct avx256_pcg_state_setseq_64 { // Internals are *Private*.
@@ -159,23 +160,28 @@ static inline void avx256_pcg32_initialize(avx256_pcg32_random_t *rng,
   rng->pcg32_mult_h = _mm256_set1_epi64x(multiplier_prod >> 32);
 }
 
-// untested
 static inline __m256i hacked_mm256_rorv_epi32(__m256i x, __m256i r) {
+#if defined(__AVX512VL__)
+  return _mm256_rorv_epi32(x, r);
+#else
   return _mm256_or_si256(
       _mm256_sllv_epi32(x, _mm256_sub_epi32(_mm256_set1_epi32(32), r)),
       _mm256_srlv_epi32(x, r));
+#endif
 }
 
-// untested
 static inline __m256i hacked_mm256_mullo_epi64(__m256i x, __m256i ml,
                                                __m256i mh) {
-  __m256i xl =
-      _mm256_and_si256(x, _mm256_set1_epi64x(UINT64_C(0x00000000ffffffff)));
+#if defined(__AVX512DQ__) && defined(__AVX512VL__)
+  __m256i mult = _mm256_blend_epi32(ml, _mm256_slli_epi64(mh, 32), 0xAA);
+  return _mm256_mullo_epi64(x, mult);
+#else
   __m256i xh = _mm256_srli_epi64(x, 32);
-  __m256i hl = _mm256_slli_epi64(_mm256_mul_epu32(xh, ml), 32);
-  __m256i lh = _mm256_slli_epi64(_mm256_mul_epu32(xl, mh), 32);
-  __m256i ll = _mm256_mul_epu32(xl, ml);
-  return _mm256_add_epi64(ll, _mm256_add_epi64(hl, lh));
+  __m256i hl = _mm256_mul_epu32(xh, ml);
+  __m256i lh = _mm256_mul_epu32(x, mh);
+  __m256i ll = _mm256_mul_epu32(x, ml);
+  return _mm256_add_epi64(ll, _mm256_slli_epi64(_mm256_add_epi64(hl, lh), 32));
+#endif
 }
 
 static inline __m128i avx256_pcg32_random_r(avx256_pcg32_random_t *rng) {
@@ -187,9 +193,9 @@ static inline __m128i avx256_pcg32_random_r(avx256_pcg32_random_t *rng) {
   __m256i xorshifted = _mm256_srli_epi64(
       _mm256_xor_si256(_mm256_srli_epi64(oldstate, 18), oldstate), 27);
   __m256i rot = _mm256_srli_epi64(oldstate, 59);
-  return _mm256_castsi256_si128(
-      _mm256_permutevar8x32_epi32(hacked_mm256_rorv_epi32(xorshifted, rot),
-                                  _mm256_set_epi32(7, 7, 7, 7, 6, 4, 2, 0)));
+  __m256i rotated = hacked_mm256_rorv_epi32(xorshifted, rot);
+  return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
+      rotated, _mm256_set_epi32(7, 7, 7, 7, 6, 4, 2, 0)));
 }
 #endif
 
@@ -272,9 +278,9 @@ static inline __m512i avx512bis_pcg32_random_r(avx512bis_pcg32_random_t *rng) {
   __m512i xs1 = _mm512_srli_epi64(
       _mm512_xor_epi64(_mm512_srli_epi64(oldstate1, 18), oldstate1), 27);
   __m512i rot1 = _mm512_srli_epi64(oldstate1, 59);
-  __m512i xs_packed = _mm512_permutex2var_epi32(xs0, rng->pack_idx, xs1);
-  __m512i rot_packed = _mm512_permutex2var_epi32(rot0, rng->pack_idx, rot1);
-  return _mm512_rorv_epi32(xs_packed, rot_packed);
+  __m512i r0 = _mm512_rorv_epi32(xs0, rot0);
+  __m512i r1 = _mm512_rorv_epi32(xs1, rot1);
+  return _mm512_permutex2var_epi32(r0, rng->pack_idx, r1);
 }
 #endif
 
